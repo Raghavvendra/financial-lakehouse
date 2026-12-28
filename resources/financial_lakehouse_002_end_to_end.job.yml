@@ -1,0 +1,119 @@
+resources:
+  jobs:
+    financial_lakehouse_002_end_to_end:
+      name: financial_lakehouse_002_end_to_end
+      tasks:
+        - task_key: register_inputs
+          disabled: false
+          email_notifications: {}
+          notebook_task:
+            base_parameters:
+              fl_catalog: "${resources.schemas.fl002_output.catalog_name}"
+              fl_output_schema: "${resources.schemas.fl002_output.name}"
+              fl_landing_file: "${var.landing_file}"
+              fl_run_id: '{{job.run_id}}'
+            notebook_path: ../src/FL002_01_Register.ipynb
+            source: WORKSPACE
+          run_if: ALL_SUCCESS
+          timeout_seconds: 0
+          webhook_notifications: {}
+        - task_key: load_bronze
+          depends_on:
+            - task_key: register_inputs
+          disabled: false
+          email_notifications: {}
+          notebook_task:
+            base_parameters:
+              fl_catalog: "${resources.schemas.fl002_output.catalog_name}"
+              fl_output_schema: "${resources.schemas.fl002_output.name}"
+              fl_landing_file: "${var.landing_file}"
+              fl_run_id: '{{job.run_id}}'
+            notebook_path: ../src/FL002_02_Bronze.ipynb
+            source: WORKSPACE
+          run_if: ALL_SUCCESS
+          timeout_seconds: 0
+          webhook_notifications: {}
+        - task_key: silver_payments
+          depends_on:
+            - task_key: load_bronze
+          disable_auto_optimization: true
+          disabled: false
+          email_notifications: {}
+          max_retries: 0
+          min_retry_interval_millis: 900000
+          notebook_task:
+            base_parameters:
+              fl_catalog: "${resources.schemas.fl002_output.catalog_name}"
+              fl_output_schema: "${resources.schemas.fl002_output.name}"
+              fl_run_id: '{{job.run_id}}'
+            notebook_path: ../src/silver/FL002_17_Silver_Payments.ipynb
+            source: WORKSPACE
+          retry_on_timeout: false
+          run_if: ALL_SUCCESS
+          timeout_seconds: 0
+          webhook_notifications: {}
+        - task_key: reconcile_settlements
+          depends_on:
+            - task_key: silver_merchants
+          disable_auto_optimization: true
+          disabled: false
+          email_notifications: {}
+          max_retries: 0
+          min_retry_interval_millis: 900000
+          notebook_task:
+            base_parameters:
+              fl_catalog: "${resources.schemas.fl002_output.catalog_name}"
+              fl_output_schema: "${resources.schemas.fl002_output.name}"
+              fl_run_id: '{{job.run_id}}'
+            notebook_path: ../src/silver/FL002_19_Silver_Settlement_Reconciliation.ipynb
+            source: WORKSPACE
+          retry_on_timeout: false
+          run_if: ALL_SUCCESS
+          timeout_seconds: 0
+          webhook_notifications: {}
+        - task_key: publish_gold
+          depends_on:
+            - task_key: reconcile_settlements
+          disable_auto_optimization: true
+          disabled: false
+          email_notifications: {}
+          max_retries: 0
+          min_retry_interval_millis: 900000
+          notebook_task:
+            base_parameters:
+              fl_catalog: "${resources.schemas.fl002_output.catalog_name}"
+              fl_output_schema: "${resources.schemas.fl002_output.name}"
+              fl_run_id: '{{job.run_id}}'
+            notebook_path: ../src/gold/FL002_20_Gold_Publication.ipynb
+            source: WORKSPACE
+          retry_on_timeout: false
+          run_if: ALL_SUCCESS
+          timeout_seconds: 0
+          webhook_notifications: {}
+        - task_key: silver_merchants
+          depends_on:
+            - task_key: silver_payments
+          disable_auto_optimization: true
+          disabled: false
+          email_notifications: {}
+          max_retries: 0
+          min_retry_interval_millis: 900000
+          notebook_task:
+            base_parameters:
+              fl_catalog: "${resources.schemas.fl002_output.catalog_name}"
+              fl_output_schema: "${resources.schemas.fl002_output.name}"
+              fl_run_id: '{{job.run_id}}'
+            notebook_path: ../src/silver/FL002_18_Silver_Merchant_SCD2.ipynb
+            source: WORKSPACE
+          retry_on_timeout: false
+          run_if: ALL_SUCCESS
+          timeout_seconds: 0
+          webhook_notifications: {}
+      email_notifications:
+        no_alert_for_skipped_runs: false
+      max_concurrent_runs: 1
+      performance_target: PERFORMANCE_OPTIMIZED
+      queue:
+        enabled: true
+      timeout_seconds: 0
+      webhook_notifications: {}

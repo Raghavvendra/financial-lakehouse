@@ -1,0 +1,46 @@
+# Databricks deployment state
+.databricks/
+.databrickscfg
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Python virtual environments
+.venv/
+venv/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Jupyter notebook checkpoints
+.ipynb_checkpoints/
+
+# Local development environments
+.vscode/
+.idea/
+
+# Local datasets and exports
+/data/
+/exports/
+/backups/
+*.zip
+
+# Infrastructure state
+*.tfstate
+*.tfstate.*
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Operating system files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,310 @@
+name: Repository checks
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_deploy_token:
+        description: 'Only test the deployment credential against the workspace identity API. Leave deploy_sha empty.'
+        type: boolean
+        required: false
+        default: false
+      deploy_sha:
+        description: 'Leave blank to preview. To deploy dev, enter the reviewed 40-character main commit SHA.'
+        required: false
+        type: string
+        default: ''
+  push:
+    branches: [main, 'ci/**']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check notebooks, file inventory and documentation links
+        run: python3 tests/check_repository.py
+      - name: Test settlement decisions
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements-test.txt
+          .venv/bin/python -m pytest -v tests/test_reconciliation.py
+
+  databricks-auth:
+    name: Verify Databricks identity
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Check workspace authentication without printing identity
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DBX_PAT: ${{ secrets.DATABRICKS_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import json
+          import os
+          import re
+
+          host = os.environ["DATABRICKS_HOST"].strip().rstrip("/")
+          pat = os.environ["DBX_PAT"].strip()
+          if not pat:
+              raise SystemExit("Missing Databricks token.")
+          if not re.fullmatch(r"https://[a-z0-9-]+\.cloud\.databricks\.com", host):
+              raise SystemExit("Expected an AWS Databricks workspace HTTPS URL.")
+          # No redirects. Keep the response body and identity out of logs.
+          conn = http.client.HTTPSConnection(host.removeprefix("https://"), timeout=20)
+          try:
+              conn.request("GET", "/api/2.0/preview/scim/v2/Me",
+                           headers={"Authorization": "Bearer " + pat})
+              response = conn.getresponse()
+              if response.status != 200:
+                  raise SystemExit(f"Workspace identity request failed (HTTP {response.status}).")
+              account = json.loads(response.read())
+              if not isinstance(account, dict) or not account.get("id"):
+                  raise SystemExit("No identity ID in the response.")
+          except (OSError, ValueError, http.client.HTTPException):
+              raise SystemExit("Check workspace connectivity and response format.") from None
+          finally:
+              conn.close()
+          print("Databricks workspace authentication passed.")
+          PY
+
+  verify-deployment-identity:
+    name: Verify deployment token only
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.verify_deploy_token
+    needs: databricks-auth
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    steps:
+      - name: Check main before using the deployment credential
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_SHA: ${{ inputs.deploy_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$DEPLOY_SHA" || "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo "Use a fresh verification request with deploy_sha empty."
+            exit 1
+          fi
+          current="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo "main has moved. Start a new verification."
+            exit 1
+          fi
+      - name: Test the saved deployment credential without deploying
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DBX_DEPLOY_PAT: ${{ secrets.DATABRICKS_DEPLOY_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import json
+          import os
+          import re
+
+          host = os.environ["DATABRICKS_HOST"].strip().rstrip("/")
+          pat = os.environ.pop("DBX_DEPLOY_PAT").strip()
+          if not re.fullmatch(r"https://[a-z0-9-]+\.cloud\.databricks\.com", host):
+              raise SystemExit("Unexpected workspace host.")
+          if not pat:
+              raise SystemExit("Deployment credential missing.")
+          if not pat.isascii() or not pat.isprintable() or any(x in pat for x in (" ", "'", '"')):
+              raise SystemExit("Deployment credential has unexpected characters. Check the saved value.")
+          conn = http.client.HTTPSConnection(host.removeprefix("https://"), timeout=20)
+          try:
+              conn.request("GET", "/api/2.0/preview/scim/v2/Me",
+                           headers={"Authorization": "Bearer " + pat})
+              response = conn.getresponse()
+              if response.status != 200:
+                  raise SystemExit(f"Deployment identity check failed (HTTP {response.status}).")
+              account = json.loads(response.read())
+              if not isinstance(account, dict) or not account.get("id"):
+                  raise SystemExit("Unexpected deployment identity response.")
+          except (OSError, ValueError, http.client.HTTPException):
+              raise SystemExit("Deployment identity request or JSON parsing failed.") from None
+          finally:
+              conn.close()
+          print("Deployment identity check passed (HTTP 200). No bundle commands executed.")
+          PY
+
+  dev-plan:
+    name: Validate dev bundle and deploy only on request
+    concurrency:
+      group: financial-lakehouse-002-dev
+      cancel-in-progress: false
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.verify_deploy_token
+    needs: databricks-auth
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Databricks CLI
+        uses: databricks/setup-cli@29d6ef6fff8633171b332ddf59dcf0989cb3c42f # v1.33.0
+        with:
+          version: '1.33.0'
+      - name: Verify the requested commit is still on top of main
+        if: inputs.deploy_sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_SHA: ${{ inputs.deploy_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 || "$DEPLOY_SHA" != "$GITHUB_SHA" || "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "Start a fresh manual run with the full SHA of the reviewed main commit."
+            exit 1
+          fi
+          current="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo "main has moved. Review the latest commit before deploying."
+            exit 1
+          fi
+      - name: Check dev plan, optionally deploy and verify again
+        env:
+          DEPLOY_SHA: ${{ inputs.deploy_sha }}
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          # Select one credential only after the requested revision has passed the guard.
+          DBX_PAT: ${{ inputs.deploy_sha == '' && secrets.DATABRICKS_TOKEN || '' }}
+          DBX_DEPLOY_PAT: ${{ inputs.deploy_sha != '' && secrets.DATABRICKS_DEPLOY_TOKEN || '' }}
+          DATABRICKS_AUTH_TYPE: pat
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import json
+
+          host = os.environ["DATABRICKS_HOST"].strip().rstrip("/")
+          requested = os.environ.get("DEPLOY_SHA", "")
+          reader = os.environ.pop("DBX_PAT", "").strip()
+          writer = os.environ.pop("DBX_DEPLOY_PAT", "").strip()
+          if requested:
+              if (os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"
+                      or os.environ["GITHUB_REF"] != "refs/heads/main"
+                      or os.environ["GITHUB_RUN_ATTEMPT"] != "1"
+                      or not re.fullmatch(r"[0-9a-f]{40}", requested)
+                      or requested != os.environ["GITHUB_SHA"]):
+                  raise SystemExit("Deployment requires a fresh dispatch for the reviewed main commit.")
+              if reader or not writer:
+                  raise SystemExit("Expected only DATABRICKS_DEPLOY_TOKEN for dev deployment.")
+              pat = writer
+          else:
+              if writer or not reader:
+                  raise SystemExit("Expected only the read-only DATABRICKS_TOKEN for preview.")
+              pat = reader
+          if not re.fullmatch(r"https://[a-z0-9-]+\.cloud\.databricks\.com", host):
+              raise SystemExit("Check the workspace host and token settings.")
+          os.environ["DATABRICKS_HOST"] = host
+          os.environ["DATABRICKS_TOKEN"] = pat
+
+          # Report fixed categories only. CLI output can include account details.
+          def cli(label, *args, timeout=90):
+              try:
+                  result = subprocess.run(
+                      ["databricks", *args], stdin=subprocess.DEVNULL,
+                      capture_output=True, text=True, errors="replace", timeout=timeout,
+                  )
+              except subprocess.TimeoutExpired:
+                  raise SystemExit(f"{label} timed out. Check workspace state before retrying.") from None
+              if result.returncode:
+                  message = (result.stderr + "\n" + result.stdout).lower()
+                  markers = {
+                      "scope": r"insufficient.scope|token scope|scope required|missing.scopes?",
+                      "access denied": r"permission.denied|not authorized|forbidden|insufficient privileges|\b403\b",
+                      "authentication": r"unauthenticated|invalid token|\b401\b",
+                      "active run": r"(job|pipeline) \d+ is running|active runs? detected",
+                      "deployment lock": r"deploy\.lock|deployment lock|lock held|lock acquisition",
+                      "upload": r"failed to upload|upload failed|error uploading|cannot upload",
+                      "deployment history": r"deployment history|create.version|bundle.deployment",
+                      "unavailable resource": r"resource.does.not.exist|not found|\b404\b",
+                      "rate limit": r"too many requests|rate.limit|\b429\b",
+                      "connectivity": r"connection (reset|refused)|timed out|deadline exceeded",
+                      "approval": r"requires approval|does not support prompting",
+                  }
+                  hints = ", ".join(k for k, v in markers.items() if re.search(v, message))
+                  raise SystemExit(f"{label} failed (exit {result.returncode}). "
+                                   f"CLI hints: {hints or 'unclassified'}. Raw output withheld.")
+              return result
+
+          def bundle(command, *flags):
+              result = cli(f"Bundle {command}", "bundle", command, "-t", "dev", *flags,
+                           timeout=240 if command == "deploy" else 120)
+              return re.sub(r"\x1b\[[0-9;]*m", "", result.stdout + "\n" + result.stderr)
+
+          def read_json(label, *args):
+              result = cli(label, *args, "-o", "json", timeout=45)
+              try:
+                  return json.loads(result.stdout)
+              except ValueError:
+                  raise SystemExit(f"{label} returned invalid JSON.") from None
+
+          def check_run_access():
+              config = read_json("Dev summary", "bundle", "summary", "-t", "dev")
+              try:
+                  job = config["resources"]["jobs"]["financial_lakehouse_002_end_to_end"]
+                  identifier = str(job["id"])
+              except (KeyError, TypeError):
+                  raise SystemExit("Cannot resolve the deployed dev job from the summary.") from None
+              if not re.fullmatch(r"[1-9][0-9]*", identifier):
+                  raise SystemExit("Invalid dev job identifier in bundle summary.")
+              print("Resolved the deployed dev job. Checking active runs.", flush=True)
+              runs = read_json("Jobs list-runs", "jobs", "list-runs", "--job-id", identifier,
+                               "--active-only", "--limit", "1")
+              if isinstance(runs, dict):
+                  runs = runs.get("runs")
+              if not isinstance(runs, list):
+                  raise SystemExit("Unexpected response from Jobs list-runs.")
+              if runs:
+                  raise SystemExit("Jobs list-runs succeeded. Active run detected. Stopping.")
+              print("Jobs list-runs succeeded. No active runs.", flush=True)
+
+          bundle("validate", "--strict")
+          print("Strict dev validation passed.", flush=True)
+
+          def check_plan():
+              plan = bundle("plan")
+              matches = re.findall(
+                  r"(?m)^\s*Plan: (\d+) to add, (\d+) to change, (\d+) to delete, (\d+) unchanged\s*$",
+                  plan,
+              )
+              if len(matches) != 1:
+                  raise SystemExit("Expected exactly one plan summary. Inspect the dev plan locally.")
+              counts = tuple(map(int, matches[0]))
+              print("Plan: %d to add, %d to change, %d to delete, %d unchanged" % counts, flush=True)
+              if counts != (0, 0, 0, 2):
+                  raise SystemExit("Resource plan differs from the baseline. Inspect the dev target before continuing.")
+
+          check_plan()
+          check_run_access()
+          if not requested:
+              print("Preview complete. Deployment skipped.")
+          else:
+              print(f"Deploying dev commit {requested}.", flush=True)
+              bundle("deploy", "--fail-on-active-runs")
+              print("Dev deployment completed. Checking the resulting plan.", flush=True)
+              check_plan()
+              print("Post-deployment resource check passed.")
+          PY

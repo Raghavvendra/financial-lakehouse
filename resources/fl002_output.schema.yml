@@ -1,0 +1,8 @@
+resources:
+  schemas:
+    fl002_output:
+      catalog_name: ${var.output_catalog}
+      name: fl002_bundle_dev
+      comment: Dedicated development tables for Financial Lakehouse 002
+      lifecycle:
+        prevent_destroy: true

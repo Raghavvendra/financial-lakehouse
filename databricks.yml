@@ -1,0 +1,28 @@
+bundle:
+  name: financial_lakehouse_002
+  deployment:
+    lock:
+      enabled: true
+
+include:
+  - resources/*.yml
+
+sync:
+  paths:
+    - src
+
+variables:
+  output_catalog:
+    description: Unity Catalog catalog for development tables
+  landing_file:
+    description: Verified input archive on a Unity Catalog volume
+
+targets:
+  dev:
+    default: true
+    mode: development
+    presets:
+      jobs_max_concurrent_runs: 1
+    variables:
+      output_catalog: workspace
+      landing_file: /Volumes/workspace/default/fl001_landing/fl001.zip
