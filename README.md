@@ -1,65 +1,44 @@
-# Financial Lakehouse 002
+# Payment reconciliation on Databricks
 
-**Payment settlement reconciliation and controlled publication on Databricks**
+I built this pipeline to reconcile an internal payments ledger with a processor feed. One test case explains why I check individual payments even when the totals agree.
 
-A processor can pay ₹100 too little on one payment and ₹100 too much on another. The totals agree, yet both payments need investigation. This project reconciles synthetic INR settlements at payment level, records a decision for each scenario and publishes only approved facts.
+| Payment | Ledger | Processor | Ledger − processor |
+|---|---:|---:|---:|
+| P002 | ₹3,500 | ₹3,400 | +₹100 |
+| P003 | ₹2,000 | ₹2,100 | −₹100 |
+| **Total** | **₹5,500** | **₹5,500** | **₹0** |
 
-[Architecture](docs/architecture.md) · [Deployment runbook](docs/runbook.md) · [Replay evidence](docs/evidence/replay-validation.md) · [Verification SQL](sql/verify_replay.sql)
+In this [two-payment test](tests/test_reconciliation.py), the processor paid ₹100 too little on P002 and ₹100 too much on P003. The net gap is zero, but the absolute differences add up to **₹200**. The settlement is held.
 
-## What happened on replay?
+## What reached Gold
 
-Three sequential runs of the six-task Databricks Free Edition job processed the same synthetic batch. Each run recorded two settlement decisions. Across all three runs, Gold retained **four distinct payments totaling ₹12,000** in a single release. The latest Delta commit stayed at version 1 with the same timestamp.
+I ran one synthetic batch three times on Databricks Free Edition. Its two scenarios reuse payment IDs, so I reconcile each scenario separately. The blocked case includes the pair above, two unmatched payments and a quarantined event.
 
-| Scenario | Internal ledger | Processor | Absolute difference on matched pairs | Decision | Published rows |
-|---|---:|---:|---:|---|---:|
-| Eligible | ₹12,000 | ₹12,000 | ₹0 | APPROVED | 4 |
-| Blocked | ₹12,000 | ₹11,200 | ₹200 | HELD | 0 |
+| Scenario | Decision | Published payments | Published amount |
+|---|---|---:|---:|
+| Eligible | APPROVED | 4 | ₹12,000 |
+| Blocked | HELD | 0 | ₹0 |
 
-The two scenarios share payment IDs. They are independent test cases and their amounts must stay separate. The blocked case also has missing payments and a quarantined event. A separate two-payment test isolates the offsetting errors.
+Each execution recorded two decisions. After the third run, the Gold table still held **one release**. The latest commit was still Delta version 1, with the same timestamp as the first run. See the [replay report](docs/evidence/replay-validation.md) and [verification SQL](sql/verify_replay.sql).
 
-## How to verify the result
+## Implementation
 
-- **Review the decision rule.** The [nine local test cases](tests/test_reconciliation.py) include offsetting errors, missing payment IDs, quarantine and a one-paisa mismatch.
-- **Trace the deployment.** The [GitHub Actions workflow](.github/workflows/repository-checks.yml) runs the repository checks and tests. Development deployment requires a manual request with the reviewed commit SHA. The workflow checks the resource plan before and after deployment.
-- **Check the financial outcome.** After deployment, a separate manual job run added two decisions and left Gold unchanged. Compare the [recorded results](docs/evidence/replay-validation.md) with the [verification queries](sql/verify_replay.sql).
+The [six-task job](resources/financial_lakehouse_002_end_to_end.job.yml) runs PySpark and Spark SQL notebooks against Delta tables in Unity Catalog.
 
-## Follow one payment through the job
+- **Bronze** records the input files and preserves the source position of each delivery.
+- **Silver** resolves out-of-order payment versions, assigns the merchant category effective on the payment date, and uses a full outer join to retain unmatched payments on either side. Amounts are stored in integer paise.
+- **Gold** checks the recorded Silver versions and the approval before writing. On replay it verifies the existing facts and skips the insert.
 
-| Task | Decision or check |
-|---|---|
-| [Register inputs](src/FL002_01_Register.ipynb) | Verify the six source files and establish a stable batch identity. |
-| [Load Bronze](src/FL002_02_Bronze.ipynb) | Check the registration receipt and retain 33 source records with lineage. |
-| [Classify payments](src/silver/FL002_17_Silver_Payments.ipynb) | Distinguish redeliveries, invalid events and current source versions. |
-| [Resolve merchants](src/silver/FL002_18_Silver_Merchant_SCD2.ipynb) | Assign the merchant category in effect on the payment date. |
-| [Reconcile settlements](src/silver/FL002_19_Silver_Settlement_Reconciliation.ipynb) | Account for unmatched keys on both sides and record the Silver versions behind each decision. |
-| [Publish Gold](src/gold/FL002_20_Gold_Publication.ipynb) | Recheck approval against pinned snapshots and verify any existing release before writing. |
+[Architecture and notebook map](docs/architecture.md) · [Databricks runbook](docs/runbook.md) · [GitHub Actions](.github/workflows/repository-checks.yml)
 
-The implementation uses PySpark, Spark SQL, Delta Lake, Unity Catalog and a Databricks Declarative Automation Bundle. The [job definition](resources/financial_lakehouse_002_end_to_end.job.yml) controls execution order. The [schema resource](resources/fl002_output.schema.yml) isolates development tables.
+## Run the decision tests locally
 
-## Start locally
-
-From the repository root, use Python 3.10 or later and Git to inspect the source without contacting Databricks.
-
-```bash
-python3 tests/check_repository.py
-```
-
-The [runbook](docs/runbook.md) covers authentication, deployment and a repeatable replay check. Running the notebooks requires the original six-file synthetic archive in an accessible volume. This repository excludes raw data, workspace state and private run exports.
-
-## Scope
-
-This job handles one registered batch with two scenarios, integer paise, one currency and at most one processor settlement per payment per scenario. It assumes a single writer. The replay evidence covers three sequential executions of that batch. Concurrent publication, split settlements and automatic correction of prior releases require separate designs.
-
-## Test settlement decisions
-
-Run the following commands from the repository root on Ubuntu with Python 3.12+ and venv available.
+From a local checkout, use Python 3.12+ with `venv`. The nine tests pass synthetic rows directly to the Silver notebook's decision function. They run without Spark, workspace credentials or payment files.
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-test.txt
-.venv/bin/python -m pytest -v tests/test_reconciliation.py
+.venv/bin/python -m pytest -q tests/test_reconciliation.py
 ```
 
-The [decision tests](tests/test_reconciliation.py) load the Python functions from the Silver reconciliation notebook using the Python syntax tree. They supply synthetic rows in paise at the output boundary of the full outer join. One case holds two opposite ₹100 errors even though the totals match. Another case catches different payment IDs with equal amounts. The workflow runs these tests after the repository check.
-
-These unit tests cover the approval decision and its recorded reasons. The Spark join, upstream validation, Delta writes and Gold publication require a separate integration run.
+The full Spark job requires the original six-file archive, which is outside this repository. The recorded runs cover one fixed batch, a single writer and at most one processor settlement per payment. Split settlements, cross-batch corrections and concurrent publication are outside that scope.

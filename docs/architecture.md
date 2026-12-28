@@ -1,67 +1,52 @@
-# How a payment reaches Gold
+# From payment delivery to Gold
 
-[Project overview](../README.md) · [Runbook](runbook.md) · [Observed results](evidence/replay-validation.md)
+[Overview](../README.md) · [Runbook](runbook.md) · [Replay results](evidence/replay-validation.md)
 
-## Data flow and publication decision
-
-The arrows below show data dependencies. The six job tasks execute in sequence. The approval and hold branches represent data outcomes within that sequence.
+The job runs six tasks in sequence. The diagram shows the data each decision depends on. A held settlement is a valid outcome, so a job can succeed while publishing only the approved scenario.
 
 ```mermaid
 flowchart TD
-    A["Six files in two scenarios"] --> B["Register file identities"]
-    B --> C["Bronze source records"]
-    B --> T["Manifest and task events"]
-    T --> C
-    C --> P["Payment decisions"]
-    C --> M["Merchant history"]
-    P --> L["Settled payments with dated merchant keys"]
-    M --> L
-    C --> S["Processor settlements"]
-    L --> R["Full outer reconciliation"]
-    S --> R
-    P --> Q["Quarantine evidence"]
-    R --> D{"Matched, balanced and clear of quarantine?"}
-    Q --> D
-    D -->|No| H["Record HELD and reasons"]
-    D -->|Yes| V["Record APPROVED and verify pinned versions"]
-    V --> G["Publish or verify existing Gold facts"]
+    A["File manifest and Bronze records"] --> B["Current payment versions"]
+    A --> C["Merchant history"]
+    A --> D["Processor settlements"]
+    B --> E["Settled payments"]
+    C --> F["Merchant lookup by payment date"]
+    E --> F
+    F --> G["Full outer join by payment"]
+    D --> G
+    B --> H["Quarantined events"]
+    G --> I{"Nonempty, fully matched, equal amounts and no quarantine?"}
+    H --> I
+    I -->|No| J["HELD with reasons"]
+    I -->|Yes| K["APPROVED with Silver versions"]
+    K --> L["Verify approval and publish or reuse Gold facts"]
 ```
 
-## Three identities that matter
+## Two cases where a total can mislead
 
-| Identity | Meaning | Replay behavior |
-|---|---|---|
-| Job run | One invocation of the workflow | Changes on a fresh run. Audit entries record both invocations. |
-| Batch and input | Content identity derived from the registered source files | Remains stable when the same files are processed again. |
-| Gold release | Approved scope, rule and Silver snapshots for the batch | An identical release reuses verified facts and preserves the original approval lineage. |
+**Delivery order.** Delivery D010 arrives after D009 but carries version 1 of P002. D009 carries version 2. Choosing the last arrival would reduce P002 from ₹3,500 to ₹3,000. Silver ranks accepted source versions within each payment before checking settlement status.
 
-The notebook parameter `fl_run_id` carries the job run ID. The merchant step uses the dated dimension and scoped payment rows. A run ID alone cannot establish whether a payment is new.
+**Merchant history.** M001 changed from Retail to Wholesale on 1 July 2026. Joining every payment to the current merchant row would move the ₹5,000 June payment into Wholesale while leaving the total intact. The SCD Type 2 join includes the start date and excludes the end date. Each settled payment must match exactly one source-supplied merchant version.
 
-## Five decisions that protect the result
+## Notebook map
 
-1. **Separate delivery order from payment version.** D010 carries an older version of P002 than D009. Taking the last arrival would reduce the amount from ₹3,500 to ₹3,000. The highest accepted source version determines current state.
-2. **Resolve the merchant at payment time.** For M001 the Retail interval ends on 1 July 2026, when Wholesale begins. A half-open interval includes its start and excludes its end. A June payment keeps Retail. The join must yield exactly one dated match per settled payment.
-3. **Compare both sides.** A full outer join preserves ledger-only and processor-only payments. The signed difference is ledger less processor. An independent test uses P002 and P003 with opposite ₹100 errors. The signed sum is zero and the sum of absolute differences is ₹200.
-4. **Recheck authorization.** The publisher reads recorded Silver versions, reconstructs evidence and checks the decision. An inconsistent snapshot or approval stops publication. A valid HELD decision keeps the blocked data out of Gold while allowing the job to succeed.
-5. **Verify before reusing a release.** An empty Gold target receives the approved facts. An existing release must match the expected facts and authorization. A partial or conflicting target stops processing. An identical replay skips the insert.
-
-## Table inventory
-
-All ten tables live in the configured output catalog and schema.
-
-| Table | Unit of observation |
+| Task | Input check and output |
 |---|---|
-| `fl002_batches` | Registered input for a scenario in a batch |
-| `fl002_task_events` | Lifecycle event for a task attempt |
-| `fl002_bronze` | Source file and record position within an input |
-| `fl002_silver_payment_deliveries` | Delivery and classification, including quarantine |
-| `fl002_silver_merchant_history` | Dated merchant version within an input |
-| `fl002_silver_settled_payments` | Current settled payment with merchant version |
-| `fl002_silver_processor_settlements` | Processor settlement within an input |
-| `fl002_silver_reconciliation` | Payment comparison including one-sided records |
-| `fl002_decisions` | Decision by ingestion run, batch, scenario, input, rule and snapshots |
-| `fl002_gold_payment_facts` | Approved settled payment within the release and input scope |
+| [Register inputs](../src/FL002_01_Register.ipynb) | Verify the six file fingerprints. Register each scenario in `fl002_batches` and log the attempt in `fl002_task_events`. |
+| [Load Bronze](../src/FL002_02_Bronze.ipynb) | Require a successful registration for the same run. Preserve all 33 records and their source positions in `fl002_bronze`. |
+| [Classify payments](../src/silver/FL002_17_Silver_Payments.ipynb) | Store all 19 delivery classifications in `fl002_silver_payment_deliveries`, including redeliveries and quarantined events. |
+| [Resolve merchant versions](../src/silver/FL002_18_Silver_Merchant_SCD2.ipynb) | Validate `fl002_silver_merchant_history` and attach a dated merchant key to each row in `fl002_silver_settled_payments`. |
+| [Reconcile settlements](../src/silver/FL002_19_Silver_Settlement_Reconciliation.ipynb) | Join the ledger with `fl002_silver_processor_settlements`. Save each comparison in `fl002_silver_reconciliation` and each scenario decision in `fl002_decisions`. |
+| [Publish Gold](../src/gold/FL002_20_Gold_Publication.ipynb) | Reconstruct the decision from five recorded Silver versions. Verify or insert approved payments in `fl002_gold_payment_facts`. |
+
+## Why a new run can reuse the same release
+
+The job passes `{{job.run_id}}` to the notebooks as `fl_run_id`. That ID ties the audit records to one execution. File contents determine the input and batch identities, which stay stable across runs. Both scenarios use some of the same payment IDs, so every comparison stays within its batch, scenario and input.
+
+The release depends on the approved scope, rule and Silver versions. Gold retains the original authorization. A replay checks the existing payment rows and their approval lineage before returning `UNCHANGED`. A partial release, conflicting fact or stale approval stops publication.
 
 ## Failure boundaries
 
-Each Delta table commits separately. A task can fail after one write and before its completion event. Recovery verifies existing rows before filling an empty target. Keep a single publisher active and investigate mismatches before retrying. Limiting concurrent job runs leaves other jobs and manual writers outside that control. Some checks collect small, bounded fixtures on the driver. Larger inputs would require distributed comparisons.
+Each Delta table commits independently. If a task stops between writes, a retry checks the completed table before filling the empty one. An unexpected row stops the retry for investigation.
+
+The job limits its own concurrency to one. Other writers can still change a table between checks. The publisher assumes a single writer and idle upstream tables. Several comparisons collect bounded results on the driver. Larger inputs would require distributed checks.

@@ -1,71 +1,42 @@
-# Replay validation of the financial lakehouse
+# Settlement replay results
 
-**24 December 2026 · Databricks Free Edition · Development deployment**
+[Overview](../../README.md) · [Verification SQL](../../sql/verify_replay.sql) · [Runbook](../runbook.md)
 
-Two successful runs of the six-task job processed the same synthetic archive. The second run added two decisions, preserved the approved payment set and produced no new Gold commit.
+I ran the same synthetic batch three times in one Databricks Free Edition development schema. The first two runs used the initial deployment. For the third, I redeployed the bundle through GitHub Actions in the development repository and started the job separately.
 
-[Reproduction steps](../runbook.md) · [Verification SQL](../../sql/verify_replay.sql) · [Design](../architecture.md)
+## Results after each execution
 
-## What changed?
+| Measure | Initial run | Replay | Replay after redeployment |
+|---|---:|---:|---:|
+| Bronze rows, eligible / blocked | 16 / 17 | 16 / 17 | 16 / 17 |
+| Cumulative decisions | 2 | 4 | 6 |
+| Eligible Gold payments | 4 | 4 | 4 |
+| Blocked Gold payments | 0 | 0 | 0 |
+| Gold amount | ₹12,000 | ₹12,000 | ₹12,000 |
+| Latest Gold Delta version | 1 | 1 | 1 |
 
-The deployment created one job and one development schema. A follow-up plan reported both resources unchanged. The comparison below uses the SQL results captured after each run in that schema.
+Each run added one APPROVED decision and one HELD decision. Registration and Bronze ingestion each logged one STARTED and one SUCCEEDED event per run. After the third execution, Gold contained four distinct payment IDs and one release.
 
-| Measure | First run | After replay |
-|---|---:|---:|
-| Bronze records, eligible | 16 | 16 |
-| Bronze records, blocked | 17 | 17 |
-| Cumulative decisions | 2 | 4 |
-| Gold facts, eligible | 4 | 4 |
-| Gold facts, blocked | 0 | 0 |
-| Gold amount | ₹12,000 | ₹12,000 |
-| Latest Gold Delta version | 1 | 1 |
+## Why the blocked case was held
 
-The second query of Gold also counted four distinct payment IDs and one release. Across the two distinct job runs, the event query returned eight groups. Each run had one STARTED and one SUCCEEDED event for each of the registration and Bronze tasks. These events make each ingestion attempt visible even when published data stays unchanged.
+| Scenario | Ledger | Processor | Net gap across all payments | Absolute gap on matched payments |
+|---|---:|---:|---:|---:|
+| Eligible | ₹12,000 | ₹12,000 | ₹0 | ₹0 |
+| Blocked | ₹12,000 | ₹11,200 | ₹800 | ₹200 |
 
-## Why was one scenario held?
+In the blocked case, P002 and P003 differed by +₹100 and −₹100. Their signed differences cancel. The **₹200** measures the two mismatches in absolute terms.
 
-Both runs produced the same decisions. All calculations use integer paise. The amounts below are displayed in rupees.
+P005 appeared only in the ledger and P008 only in the processor feed. These one-sided payments account for the **₹800** net gap. The delivery table also retained quarantined event E008. The two gap measures answer different questions and cannot be added to estimate a loss.
 
-| Scenario | Ledger | Processor | Ledger less processor | Sum of absolute matched differences | Decision |
-|---|---:|---:|---:|---:|---|
-| Eligible | ₹12,000 | ₹12,000 | ₹0 | ₹0 | APPROVED |
-| Blocked | ₹12,000 | ₹11,200 | ₹800 | ₹200 | HELD |
+## Gold table history
 
-The ₹800 gap compares all ledger records with all processor records. The ₹200 measures disagreement only where the same payment exists on both sides. In the blocked test data, the ₹100 differences on P002 and P003 cancel in a signed total. P005 appears only in the ledger and P008 only on the processor side. The invalid event E008 adds a quarantine exception. The two measures answer different questions and should never be added together.
+Matching counts alone could hide a rewrite. I compared the latest history entry after each execution.
 
-## How do we know Gold avoided a rewrite?
+| Delta version | Timestamp (UTC) | Operation | Result |
+|---:|---|---|---|
+| 0 | 2026-12-24 10:56:31.278 | CREATE TABLE | Created the table |
+| 1 | 2026-12-24 10:56:41.817 | WRITE | Wrote four rows in one file |
 
-Matching counts and totals alone could hide a rewrite. The development table history showed these commits through the replay check.
+Both replays left the same version 1 timestamp in place. No new Gold commit appeared. The redeployment on 27 December (IST) also reported the job and schema unchanged in both resource plans.
 
-| Version | Operation | Time in UTC | Result |
-|---|---|---|---|
-| 0 | CREATE TABLE | 10:56:31.278 | Created the table |
-| 1 | WRITE | 10:56:41.817 | Wrote four rows in one file |
-
-The latest history entry was identical in both captures. No new version appeared between the captures. The original manual job's Gold table also retained its prior version 1 entry from 23 December, acting as a separate control.
-
-## Replay after a GitHub Actions deployment
-
-**27 December 2026 (IST) · Development**
-
-GitHub Actions deployed commit `9194757` after all nine reconciliation tests passed. The job and schema were unchanged in both the pre-deployment and post-deployment plans. A separate manual execution then replayed the same synthetic archive in the development schema.
-
-| Measure | Before execution | After execution |
-|---|---:|---:|
-| Distinct runs in the decisions table | 2 | 3 |
-| Cumulative settlement decisions | 4 | 6 |
-| Bronze rows, eligible / blocked | 16 / 17 | 16 / 17 |
-| Gold rows / distinct payment IDs | 4 / 4 | 4 / 4 |
-| Blocked rows in Gold | 0 | 0 |
-| Published amount | ₹12,000 | ₹12,000 |
-| Latest Gold Delta version | 1 | 1 |
-
-The third run added one APPROVED decision and one HELD decision. The blocked scenario again showed an ₹800 net gap and ₹200 in absolute differences across matched payments. Each of the three runs recorded exactly one STARTED event and one SUCCEEDED event for each of the registration and Bronze tasks.
-
-Gold still contained a single release. Both history captures showed the same latest WRITE at 10:56:41.817 UTC on 24 December 2026. No new Gold commit appeared during this replay.
-
-## Limits of the evidence
-
-This experiment covers sequential replay of one fixed batch. Bronze counts alone cannot establish row equality. The control checks only the original Gold table. Concurrent writes, other input batches, late corrections and throughput remain separate tests.
-
-The original two runs preceded local cleanup of saved widgets and Markdown. The cleanup check reported unchanged code cells and YAML. Raw history exports and execution identifiers remain outside the repository.
+These results cover sequential replay of one registered batch. Bronze counts establish stable volume only. The experiment did not test concurrent writers, new batches, retroactive corrections or throughput.

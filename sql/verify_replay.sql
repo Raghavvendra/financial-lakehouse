@@ -8,7 +8,7 @@ FROM fl002_bronze
 GROUP BY fixture_case
 ORDER BY fixture_case;
 
--- Filter the displayed results to the two recorded job run IDs if other runs exist.
+-- Compare the run IDs captured before and after replay.
 SELECT run_id, task_name, event, COUNT(*) AS event_count
 FROM fl002_task_events
 WHERE task_name IN ('register_inputs', 'load_bronze')
@@ -21,7 +21,7 @@ SELECT run_id, fixture_case, decision, ledger_minor, processor_minor,
 FROM fl002_decisions
 ORDER BY run_id, fixture_case;
 
--- No scenario filter here. Any blocked rows must remain visible.
+-- Group all scenarios so an unintended blocked release remains visible.
 SELECT fixture_case, currency, COUNT(*) AS facts,
        COUNT(DISTINCT payment_id) AS distinct_payments,
        COUNT(DISTINCT release_id) AS releases,

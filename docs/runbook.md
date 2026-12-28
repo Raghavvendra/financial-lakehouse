@@ -1,39 +1,40 @@
-# Deploy and verify the development job
+# Development runbook
 
-[Overview](../README.md) · [Architecture](architecture.md) · [Replay evidence](evidence/replay-validation.md)
+[Overview](../README.md) · [Architecture](architecture.md) · [Replay results](evidence/replay-validation.md)
 
-## 1. Check the source and input
+## Local checks
 
-Run the commands from the directory containing [databricks.yml](../databricks.yml). The recorded deployment used Databricks CLI 1.33.0 on Ubuntu. The local review uses Python 3.10+ and Git.
+From the repository root, use Git and Python 3.12 or later. These checks run without Databricks credentials or the input archive.
 
 ```bash
-python3 tests/check_repository.py
-databricks version
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-test.txt
+.venv/bin/python tests/check_repository.py
+.venv/bin/python -m pytest -q
 ```
 
-The job needs a Unity Catalog volume containing the registered `fl001.zip`. Each folder, `eligible/` and `blocked/`, contains `payment_events.jsonl`, `merchant_history.csv` and `settlements.csv`. Registration checks original file fingerprints. Recreating a CSV from displayed rows can change its bytes. The archive is a separate input dependency.
+The repository check covers the file inventory, notebook outputs and documentation links. The unit tests load the Silver decision functions from the notebook and supply rows at the output of the join. Spark joins and Delta writes require the workspace run below.
 
-Use an identity with access to the volume, development catalog, workspace files and serverless jobs. Choose a local profile name. The examples use `FL002`. Skip login if the intended profile already works.
+## Workspace requirements
+
+The recorded runs used Databricks Free Edition, serverless jobs and CLI 1.33.0 on Ubuntu. The development identity needs access to the input volume, the output catalog and the workspace job.
+
+The original `fl001.zip` is a separate dependency. The `eligible/` and `blocked/` directories each contain `payment_events.jsonl`, `merchant_history.csv` and `settlements.csv`. Registration checks the exact bytes of each file. Recreating the CSVs from the report will fail those checks.
+
+[databricks.yml](../databricks.yml) defines the default landing path. To use another volume, set `BUNDLE_VAR_landing_file` to its full path ending in `/fl001.zip` before planning and deploying.
+
+## Deploy from the CLI
+
+Use the intended workspace profile in place of `FL002`. Skip login if the profile is already authenticated.
 
 ```bash
 databricks auth login --profile FL002
 databricks current-user me -p FL002
-```
-
-Review the identity locally. Keep credentials and command output outside Git. The dev target supplies the landing path and output catalog. To use a different input location, set `BUNDLE_VAR_landing_file` to a valid volume path ending in `/fl001.zip` before validation, planning and deployment. Check that the same registered bytes are available there.
-
-## 2. Review the plan
-
-```bash
 databricks bundle validate --strict -t dev -p FL002
 databricks bundle plan -t dev -p FL002
 ```
 
-A fresh deployment should propose one job and one development schema. The task dependencies and notebook parameters are in the [job YAML](../resources/financial_lakehouse_002_end_to_end.job.yml). Check the output name and lifecycle settings in the [schema definition](../resources/fl002_output.schema.yml). Investigate unexpected updates or deletions before continuing. Keep the existing manually created job independent.
-
-## 3. Deploy and confirm the target
-
-Deployment writes workspace files and manages the job and schema. Job execution is a separate step.
+A fresh deployment should create one [job](../resources/financial_lakehouse_002_end_to_end.job.yml) and one [schema](../resources/fl002_output.schema.yml). Investigate unexpected updates or deletions before deploying.
 
 ```bash
 databricks bundle deploy -t dev -p FL002
@@ -41,44 +42,42 @@ databricks bundle summary -t dev -p FL002
 databricks bundle plan -t dev -p FL002
 ```
 
-Check the resolved job and schema. The schema should end in `fl002_bundle_dev`. The original experiment reported two unchanged resources after deployment. A clean plan alone cannot establish data correctness.
+Confirm that the schema ends in `fl002_bundle_dev` and the plan reports two unchanged resources. Deployment can upload notebook changes without changing the job or schema. It does not start the job.
 
-### Controlled dev redeployment from GitHub Actions
+## Run and compare
 
-Use this path only after the development job and schema already exist. Keep local deployments and job runs idle during this check. Use the existing workspace and bundle owner for both credentials.
-
-- `DATABRICKS_HOST` identifies the dev workspace.
-- `DATABRICKS_TOKEN` stays read-only for the identity check and preview.
-- `DATABRICKS_DEPLOY_TOKEN` is a separate short-lived credential. The deployment step receives it after the commit check and uses it for the plan, active-run check, deployment and verification. Missing credentials stop the step.
-
-For this two-resource baseline, start with write access to `workspace` and `bundle-deployments` plus read access to `jobs` and `unity-catalog`. Verify the effective scopes. If deployment fails, inspect the operation before granting anything else. Repository secrets can be referenced by other workflows. Restrict who can edit workflows and prefer a protected environment where available.
-
-1. Review the commit on `main`, including changes under `src/`. From the repository root, run `gh workflow run repository-checks.yml --ref main -f deploy_sha=''` for a preview. Confirm that the run used the reviewed commit, passed the tests and reported two unchanged resources.
-2. To authorize a dev redeployment, open **Actions → Repository checks → Run workflow**, choose `main` and paste the full 40-character SHA from that preview into `deploy_sha`. Leaving the field blank always selects preview. This is an operator confirmation. It does not require a second reviewer.
-3. Verify that the same run reports both deployment completion and a successful post-deployment resource check. The workflow checks the job and schema before and after deployment. A clean resource plan can still accompany notebook uploads. The workflow never starts the financial job.
-
-The workflow serializes dev checks and rejects deployment reruns, a stale commit at the revision check, and any unexpected resource count. The CLI checks for active runs during deployment. A later change outside this workflow can still race the checks. If deployment starts and a subsequent step fails, inspect the bundle summary and plan locally before starting a fresh dispatch. There is no automatic rollback.
-
-## 4. Run twice and compare
-
-The following command starts serverless compute and can write Delta tables. Use it once, capture the baseline, then repeat it with the same inputs and configuration.
+Each execution starts serverless compute and can write Delta tables. Keep other writers idle.
 
 ```bash
 databricks bundle run -t dev -p FL002 financial_lakehouse_002_end_to_end
 ```
 
-1. Record the job run ID privately. Select the development catalog and schema from the bundle summary in SQL Editor.
-2. Execute [the read-only checks](../sql/verify_replay.sql) one statement at a time. Verify the selected schema before reading any tables. Retain the baseline counts, decisions and latest Gold history entry.
-3. If an independent original Gold table exists, capture its latest history entry as a control. Keep it separate from the development results.
-4. Execute the same job again. Compare the two run IDs and both sets of results. A fresh run should add two decision rows. The approved payment set, amount and Gold version should stay unchanged.
-5. Inspect any new commit or missing audit entry before concluding that replay was safe. Compare with the [recorded experiment](evidence/replay-validation.md).
+1. Record the run ID privately. In SQL Editor, select the catalog and development schema from the bundle summary.
+2. Run the [verification SQL](../sql/verify_replay.sql) one statement at a time. Capture the Bronze counts, task events, decisions, Gold totals and latest Gold history entry.
+3. Run the same command again with the same inputs. Compare the two run IDs. Expect two additional decisions, the same four Gold payments and the same Gold version and timestamp.
+
+Raw history can identify the user and workspace. Keep it outside source control.
+
+## GitHub Actions
+
+The [workflow](../.github/workflows/repository-checks.yml) runs repository checks and unit tests on pushes to `main` or `ci/**` and pull requests targeting `main`. The public repository needs no credentials for those checks. The recorded development deployment used a separate repository.
+
+The manual workflow targets an existing development job and schema. In a deployment repository, configure `DATABRICKS_HOST`, a read-only `DATABRICKS_TOKEN` and a separate short-lived `DATABRICKS_DEPLOY_TOKEN` for the same workspace identity. Restrict workflow edits and access to credentials.
+
+| Request on main | Input | Effect |
+|---|---|---|
+| Check the deployment identity | `verify_deploy_token=true`, empty `deploy_sha` | Calls the identity endpoint and skips bundle commands. |
+| Preview | Both inputs at their defaults | Validates the bundle, checks the plan and looks for active runs. |
+| Redeploy | Verification off, `deploy_sha` set to the reviewed 40-character commit | Checks that the revision is current, deploys and verifies the plan again. |
+
+Review the preview and the source changes before redeployment. Both resource plans must show two unchanged resources. The workflow rejects deployment reruns and stops on an active job. A failure after deployment starts requires inspection of the summary and plan. There is no automatic rollback.
 
 ## Recovery
 
-| Observation | Next check |
+| Symptom | First check |
 |---|---|
-| Registration rejects the input | Compare the volume path and the exact six source files with the registered fingerprints. |
-| Bronze cannot find a successful receipt | Check the run ID passed to both tasks and the registration event for that batch. |
-| A reconciliation decision is HELD | Examine unmatched keys, amount discrepancies and quarantine evidence. The blocked case is expected to be held. |
-| The publisher reports stale evidence | Inspect the recorded and current Silver versions. Reconcile the new snapshot before publishing. |
-| A rerun finds partial or conflicting facts | Stop and preserve the history. Compare the planned scope with stored keys, amounts and approval lineage. |
+| Registration fails | Confirm the archive path and all six source fingerprints. |
+| Bronze cannot find a receipt | Compare the registration and Bronze run IDs and batch identity. |
+| Settlement is HELD | Inspect one-sided payments, amount mismatches and quarantined events. HELD is expected for the blocked case. |
+| Approval is stale | Reconcile against the current Silver versions before publishing. |
+| Existing Gold rows conflict | Preserve the table and compare payment keys, amounts and approval lineage before retrying. |
